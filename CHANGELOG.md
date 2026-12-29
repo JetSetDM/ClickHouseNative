@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, minor releases may change the API.
 
-## 0.2.0 (not released yet)
+## 0.2.0 (2026-12-30)
 
 First tagged release.
 

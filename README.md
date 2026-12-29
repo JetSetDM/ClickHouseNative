@@ -15,7 +15,7 @@ The API may still change before 1.0.
 ## Installation
 
 ```swift
-.package(url: "https://github.com/JetSetDM/ClickHouseNative.git", branch: "main")
+.package(url: "https://github.com/JetSetDM/ClickHouseNative.git", .upToNextMinor(from: "0.2.0"))
 ```
 
 Requires Swift 6.0 and macOS 15, iOS 18, tvOS 18, visionOS 2, watchOS 11, or Linux, with no external system libraries to install.
