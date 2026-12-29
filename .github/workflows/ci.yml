@@ -51,34 +51,36 @@ jobs:
       - run: swift build --build-tests
       - run: swift test --skip-build --no-parallel
 
+  # GitHub has few machines with macOS, so everything that needs one shares two of them.
+
   # Without a server, because these machines have no Docker.
   macos:
-    name: macOS ${{ matrix.arguments }}
+    name: macOS
     runs-on: macos-26
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        arguments: ["", "--sanitize thread", "--sanitize address"]
+    timeout-minutes: 60
+    env:
+      TSAN_OPTIONS: suppressions=${{ github.workspace }}/Scripts/tsan-suppressions.txt
     steps:
       - uses: actions/checkout@v7
       - run: swift --version
-      - run: swift build --build-tests ${{ matrix.arguments }}
-      - run: swift test --skip-build --no-parallel ${{ matrix.arguments }}
-        env:
-          TSAN_OPTIONS: suppressions=${{ github.workspace }}/Scripts/tsan-suppressions.txt
+      - run: swift build --build-tests
+      - run: swift test --skip-build --no-parallel
+      - name: Thread Sanitizer
+        if: ${{ !cancelled() }}
+        run: swift test --sanitize thread --scratch-path .build-thread --no-parallel
+      - name: Address Sanitizer
+        if: ${{ !cancelled() }}
+        run: swift test --sanitize address --scratch-path .build-address --no-parallel
 
   # Builds an app, because a library alone would not show missing parts.
   devices:
-    name: ${{ matrix.platform }}
+    name: iOS, tvOS, visionOS, watchOS
     runs-on: macos-26
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [iOS, tvOS, visionOS, watchOS]
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - run: >-
-          xcodebuild build -scheme ClickHouseNativeSample -destination "generic/platform=${{ matrix.platform }}"
-          CODE_SIGNING_ALLOWED=NO
+      - run: |
+          for platform in iOS tvOS visionOS watchOS; do
+            echo "=== $platform"
+            xcodebuild build -quiet -scheme ClickHouseNativeSample -destination "generic/platform=$platform" CODE_SIGNING_ALLOWED=NO
+          done
