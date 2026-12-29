@@ -1,5 +1,0 @@
-module CLZ4 [system] {
-    header "lz4.h"
-    link "lz4"
-    export *
-}

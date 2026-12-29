@@ -1,273 +1,253 @@
-# ClickHouseNative (Swift)
+# ClickHouseNative
 
-Native ClickHouse TCP driver written in Swift, built on SwiftNIO.
-Designed for Swift 6.2, cross‑platform, async/await‑first.
+A ClickHouse client for Swift that speaks the native TCP protocol. Built on SwiftNIO for async/await.
 
-## Highlights
+- Streams results as you read them, so memory use doesn't grow with result size.
+- Stores columns as typed arrays. Reading 30 million numbers takes about a third of a second.
+- Reads and inserts `Codable` models without spelling out column types.
+- Pools connections so concurrent tasks run queries in parallel.
+- Sends query parameters separately from SQL to prevent SQL injection.
+- Never changes values silently: if a value doesn't fit, you get an error. Only standard fractional rounding applies (`Double` to `Float32`, extra decimal digits, and dates rounded to the column's precision).
+- Supports LZ4 compression, TLS, multiple hosts, reconnecting, task cancellation, and SwiftLog.
 
-- Native TCP protocol (no HTTP wrapper).
-- Async/await API with streaming results.
-- LZ4 compression support.
-- TLS support (custom CA + optional client cert).
-- Multi‑host failover (round‑robin or random).
-- Query options (query id, stage).
-- Query events stream (data/progress/totals/extremes/profileInfo).
-- Strong coverage for ClickHouse core types (see below).
+The API may still change before 1.0.
 
-## Installation (SwiftPM)
-
-Add the package to your `Package.swift`:
+## Installation
 
 ```swift
-dependencies: [
-    .package(url: "https://github.com/JetSetDM/ClickHouseNative.git", from: "0.1.0")
-]
+.package(url: "https://github.com/JetSetDM/ClickHouseNative.git", branch: "main")
 ```
 
-```swift
-targets: [
-    .target(
-        name: "YourApp",
-        dependencies: [
-            .product(name: "ClickHouseNative", package: "ClickHouseNative")
-        ]
-    )
-]
-```
+Requires Swift 6.0 and macOS 15, iOS 18, tvOS 18, visionOS 2, watchOS 11, or Linux, with no external system libraries to install.
 
-## Quick Start
+Tested with ClickHouse 22.2, 23.3, 23.12, 24.8, 25.9, and 26.9.
+
+## Quick start
 
 ```swift
 import ClickHouseNative
 
-let config = CHConfig(
-    host: "127.0.0.1",
-    port: 9000,
-    database: "default",
-    user: "default",
-    password: "default",
-    compressionEnabled: true
-)
-
-let client = try await ClickHouseClient(config: config)
-
-try await client.execute("CREATE TABLE IF NOT EXISTS demo(id UInt64, name String) ENGINE=Memory")
-
-var builder = CHBlockBuilder()
-builder.addColumn(name: "id", type: CHUInt64Type(), values: [1, 2])
-builder.addColumn(name: "name", type: CHStringType(), values: ["alice", "bob"])
-let block = try builder.build()
-try await client.insert(into: "demo", block: block)
-
-let result = try await client.query("SELECT id, name FROM demo ORDER BY id")
-for try await row in result.rows() {
-    print(row["id"] as Any, row["name"] as Any)
+struct User: Codable {
+    let id: UInt64
+    let name: String
+    let email: String?
 }
+
+let client = try await ClickHouseClient(CHConfig(host: "127.0.0.1", password: "secret"))
+
+try await client.execute("""
+    CREATE TABLE IF NOT EXISTS users (id UInt64, name String, email Nullable(String)) ENGINE = MergeTree ORDER BY id
+    """)
+
+try await client.insert(into: "users", [
+    User(id: 1, name: "Ann", email: nil),
+    User(id: 2, name: "Bob", email: "bob@example.com")
+])
+
+let users = try await client.query("SELECT * FROM users", as: User.self)
+let count = try await client.queryOne("SELECT count() FROM users", as: Int.self)
 
 await client.close()
 ```
 
-## Row Decoding (Decodable)
+See [Sample/main.swift](Sample/main.swift) for more examples.
+
+## Reading
 
 ```swift
-struct User: Decodable, Sendable {
-    let id: UInt64
-    let name: String
+// All rows as models
+let users = try await client.query("SELECT * FROM users", as: User.self)
+
+// Stream models one by one for results that don't fit in memory
+for try await user in try await client.query("SELECT * FROM users").decode(User.self) {
+    print(user.name)
 }
 
-let rows = try await client.queryRows("SELECT id, name FROM demo ORDER BY id", as: User.self)
-for try await user in rows {
-    print(user.id, user.name)
+// Rows without a model
+for try await row in try await client.query("SELECT id, name FROM users") {
+    print(try row.value("id", as: UInt64.self), row["name"] ?? "NULL")
+}
+
+// Whole columns, the fastest way
+let ids = try await client.query("SELECT id FROM users").column("id", as: UInt64.self)
+for try await block in try await client.query("SELECT id, name FROM users").blocks {
+    let ids = try block.column("id", as: UInt64.self)
+    let names = try block.column("name", as: String.self)
+    print(zip(ids, names).map { "\($0): \($1)" })
 }
 ```
 
-## Query Options (queryId / stage)
+- Model properties match columns by name, including camelCase to snake_case (`userName` matches `user_name`).
+- `queryOne` returns the first row (or `nil` if empty) and tells the server to stop if more data follows.
+- Each result can be read only once. Breaking out of a loop early stops the query. If your task is cancelled or the client closes, iteration throws so a partial result never looks complete.
+- An open result holds a pool connection until you finish reading it or drop it.
+- If you pause reading longer than the server's `send_timeout` (300 s by default), ClickHouse drops the query.
+
+## Parameters
+
+Pass values with `{name:Type}` placeholders. They are sent separately from the SQL, so user input cannot alter the query:
 
 ```swift
-let options = CHQueryOptions(queryId: "q-\(UUID().uuidString)", stage: .complete)
-try await client.execute("SELECT 1", options: options)
-```
-
-## Query Events (progress / totals / extremes / profileInfo)
-
-```swift
-let settings: [String: CHSettingValue] = [
-    "extremes": .int64(1),
-    "max_block_size": .int64(2048)
-]
-
-let events = try await client.queryEvents(
-    "SELECT number % 10 AS k, sum(number) AS s FROM system.numbers LIMIT 100000 GROUP BY k WITH TOTALS",
-    settings: settings
+let found = try await client.query(
+    "SELECT * FROM users WHERE id > {id:UInt64} AND name IN {names:Array(String)} LIMIT {limit:UInt32}",
+    parameters: ["id": 0, "names": ["Ann", "it's Bob"], "limit": 10],
+    as: User.self
 )
+let total = try await client.queryOne("SELECT count() FROM {table:Identifier}", parameters: ["table": "users"], as: Int.self)
+```
 
-for try await event in events {
+Use any ClickHouse type in the placeholder and pass any Swift value that fits a column of that type: `Date`, `UUID`, optionals, arrays, or dictionaries. Values that don't fit throw an error. Use `Identifier` for table and column names.
+
+Parameters require ClickHouse 22.8+. Before 26.9, a parameter can't share its name with a multi-word setting such as `max_threads`, and very large or small `Float64` values can be off in the last digit.
+
+## Inserting
+
+```swift
+// Models
+try await client.insert(into: "users", [User(id: 3, name: "Eve", email: nil)])
+
+// Columns
+try await client.insert(into: "users", columns: ["id": [4, 5], "name": ["Kim", "Lee"]])
+
+// Stream any AsyncSequence of models in batches as they arrive
+let newUsers = AsyncStream<User> { continuation in
+    for id in 100..<100_000 { continuation.yield(User(id: UInt64(id), name: "user \(id)", email: nil)) }
+    continuation.finish()
+}
+try await client.insert(into: "users", newUsers)
+
+// Stream blocks directly, the fastest way to copy data between tables or servers
+try await client.insert(into: "users", client.query("SELECT * FROM users WHERE id < 3").blocks)
+```
+
+ClickHouse supplies the column types. Omitted columns get their default values, and table and column names are quoted automatically. Pass `table` or `database.table` to `into:`; if a name contains a dot, pass `database:` separately. One large insert is much better for ClickHouse than many small ones.
+
+For models, columns, and blocks, all values are checked before anything is sent: if a value doesn't fit its column, `insert` throws and nothing is inserted. Large inserts are split into multiple blocks on the wire, so if the connection drops mid-insert, earlier blocks may already be in the table.
+
+An insert from an `AsyncSequence` sends rows in batches as they arrive (at least once a second while rows come in) and finishes when the sequence ends. ClickHouse commits rows in chunks of about a million. If the sequence throws, a value doesn't fit, or the task is cancelled, only uncommitted rows are dropped, so earlier rows can end up in the table (ClickHouse 22 keeps everything that has arrived). For an unbounded sequence, end the insert periodically and start a new one.
+
+## Settings, query ID, progress
+
+Pass per-query `settings` or a custom `id` on queries and inserts, or use `events(_:)` to read progress and stats alongside data:
+
+```swift
+let result = try await client.query(
+    "SELECT number FROM numbers(1000)",
+    settings: ["max_threads": 4, "max_execution_time": 30],
+    id: "report-42"
+)
+try await print(result.column("number", as: Int.self).count)
+
+for try await event in try await client.events("SELECT sum(number) FROM numbers(100000000)") {
     switch event {
-    case .data(let block): print("block rows:", block.rowCount)
-    case .progress(let p): print("progress:", p.readRows)
-    case .totals: print("totals")
-    case .extremes: print("extremes")
-    case .profileInfo: print("profile")
+    case .progress(let progress): print("read \(progress.readRows) more rows")
+    case .data(let block): print(try block.rows.first?.value(at: 0, as: UInt64.self) ?? 0)
+    case .totals, .extremes, .profile: break
     }
 }
 ```
 
-## TLS
+## Connection
 
 ```swift
-var config = CHConfig(host: "127.0.0.1", port: 9440, user: "default", password: "default")
-config.tlsEnabled = true
-config.tlsVerifyMode = .verifyCA
-config.tlsCAFilePath = "/path/to/ca.crt"
-config.tlsClientCertificatePath = "/path/to/client.crt" // optional
-config.tlsClientKeyPath = "/path/to/client.key"         // optional
-
-let client = try await ClickHouseClient(config: config)
+var config = CHConfig(hosts: [CHHost("ch-1", port: 9440), CHHost("ch-2", port: 9440)])
+config.user = "app"
+config.password = "secret"
+config.database = "analytics"
+config.tls = CHTLS(authorities: .file("/etc/ssl/my-ca.crt"))
+config.connectTimeout = .seconds(5)
+config.queryTimeout = .seconds(120)
+config.settings = ["max_memory_usage": 4_000_000_000]
+config.pool.maxConnections = 16
+config.pool.waitTimeout = .seconds(10)
+config.logger = Logger(label: "clickhouse") // needs `import Logging`
 ```
 
-## Failover
+- Share one `ClickHouseClient` across your application. It opens up to `maxConnections` connections (8 by default) on demand, spreads them across your hosts, and closes connections idle for 5 minutes.
+- Every running query, insert, and open result holds one connection. When all connections are busy, new queries wait up to `waitTimeout` (60 s by default). Broken connections are replaced automatically on the next query.
+- You can run queries inside a result loop. If open loops use all connections, the client buffers their remaining rows in memory, up to `config.pool.maxBufferedBytes` (256 MB) total.
+- `queryTimeout` (60 s by default) limits how long the server can go silent between packets, not total query duration. Statements that send nothing until finished, like `OPTIMIZE ... FINAL`, need a longer per-query timeout: `client.execute(sql, timeout: .seconds(3600))`.
+- `close()` waits for running statements and inserts to finish, but stops open results and `AsyncSequence` inserts.
+
+### Sessions
+
+Because pooled queries can run on different connections, temporary tables, `SET`, and `USE` require a session and are refused outside one. `withSession` gives you a dedicated connection and throws if it drops, rather than silently reconnecting without your session state:
 
 ```swift
-var config = CHConfig(host: "ch-primary", port: 9000)
-config.hosts = [
-    CHHost(host: "ch-primary", port: 9000),
-    CHHost(host: "ch-secondary", port: 9000)
-]
-config.hostSelectionPolicy = .roundRobin
-let client = try await ClickHouseClient(config: config)
+let found = try await client.withSession { session in
+    try await session.execute("CREATE TEMPORARY TABLE ids (id UInt64)")
+    try await session.insert(into: "ids", columns: ["id": [1, 2]])
+    return try await session.query("SELECT * FROM users WHERE id IN ids", as: User.self)
+}
 ```
 
-## Settings / Timeouts / Socket Options
+### Logging, threading, and compression
+
+- Logging records connections and queries at `debug`, and SQL text at `trace`. Parameter values and passwords are never logged.
+- Networking runs on SwiftNIO's shared event loop group by default. Set `config.eventLoopGroup` to use your own.
+- Compression is enabled by default. Newer servers (seen on 26.9) prefer ZSTD, which this driver doesn't support, so it requests LZ4 on each query. Users with `readonly=1` cannot change settings per query: either set `network_compression_method` to `LZ4` in their server profile or connect with `compression: false`.
+
+## Errors
+
+The driver throws `CHError`. Server errors keep ClickHouse's error code:
 
 ```swift
-var config = CHConfig(host: "127.0.0.1")
-config.connectTimeout = 5
-config.queryTimeout = 30
-config.tcpKeepAlive = true
-config.socketSendBufferBytes = 1 << 20
-config.socketRecvBufferBytes = 1 << 20
-
-try await client.execute(
-    "SELECT 1",
-    settings: ["max_threads": .int64(4), "send_logs_level": .string("trace")]
-)
+do {
+    try await client.execute("SELECT * FROM no_such_table")
+} catch CHError.server(let error) where error.code == 60 {
+    print("No such table: \(error.message)")
+}
 ```
 
-## Supported Types
+For retries, check the error case: `unavailable` means the query was never sent, so retrying is safe; `timeout` and `connection` mean the server may have run it.
 
-The driver covers ClickHouse core types commonly used in production.  
-Values are mapped to Swift as listed below:
+Models can also throw `EncodingError` or `DecodingError`, and cancelled tasks throw `CancellationError`.
 
-### Numeric
+## Types
 
-- `Int8/16/32/64` → `Int64`
-- `UInt8/16/32/64` → `UInt64`
-- `Float32` → `Float`
-- `Float64` → `Double`
-- `Decimal32/64/128/256`, `Decimal(p,s)` → `Decimal` (precision up to 76)
-- `Bool` → `Bool`
+| ClickHouse | Swift |
+|---|---|
+| `Int8` ... `Int128`, `UInt8` ... `UInt128` | Matching Swift integer type, or any integer type that fits the values |
+| `Int256`, `UInt256` | `CHInt256`, `CHUInt256` |
+| `Float32`, `Float64` | `Float`, `Double` |
+| `Decimal` | `CHDecimal` (exact, up to 76 digits), `Decimal` (up to 38 digits), `String`, `Double` (reading only) |
+| `Bool` | `Bool` |
+| `String` | `String`; `Data` for raw or non-UTF-8 bytes |
+| `FixedString` | `Data`; `String` (trailing zero padding stripped) |
+| `Date`, `Date32`, `DateTime`, `DateTime64` | `Date` in UTC (rounded down to the day or second, or nearest `DateTime64` tick); `Int64` for raw values |
+| `UUID` | `UUID`, `String` |
+| `IPv4`, `IPv6` | `String`; `UInt32` (`IPv4`) or `Data` (`IPv6`) |
+| `Enum8`, `Enum16` | `String`, or an enum with `String` raw values |
+| `Nullable(T)` | `T?` |
+| `Array(T)` | `[T]` |
+| `Map(K, V)` | `[K: V]`; `CHPairs` when keys can repeat |
+| `Tuple(a T, b U)`, `Array(Tuple(...))`, `Map(K, Tuple(...))` | Nested `Codable` model, array, or dictionary of models |
+| `Tuple(T, T)` | `[T]` |
+| `LowCardinality(T)`, `SimpleAggregateFunction(f, T)` | Same as `T` |
+| `JSON` | `String` (ClickHouse 24.10+) |
+| `Point`, `Ring`, `Polygon`, `MultiPolygon` | `CHPoint`, `[CHPoint]`, ... |
 
-### Strings / Binary
+Not supported yet: `AggregateFunction`, `Variant`, `Dynamic`, and `Interval`.
 
-- `String` → `String`
-- `JSON` → `String` (raw JSON text)
-- `FixedString(N)` / `Binary(N)` → `Data`
+To read a `JSON` column, enable `output_format_native_write_json_as_string` for the query, or select `toString(column)`.
 
-### Date / Time
+Custom Swift types work too if they conform to `CHValue`. An enum with raw values needs one line:
 
-- `Date`, `Date32` → `Date`
-- `DateTime`, `DateTime('tz')` → `Date`
-- `DateTime64(scale[, 'tz'])` → `Date`
+```swift
+enum Status: String, Codable { case active, blocked }
+extension Status: CHValue {}
+```
 
-### Network / IDs
-
-- `UUID` → `UUID`
-- `IPv4` → `UInt32` (network byte order)
-- `IPv6` → `Data` (16 bytes)
-
-### Complex
-
-- `Array(T)` → `[Any?]`
-- `Tuple(...)` → `[Any?]`
-- `Map(K, V)` → `[AnyHashable: Any?]` (fallback to array of pairs if key is non‑hashable)
-- `LowCardinality(T)` → same as `T`
-- `Nullable(T)` → `Optional`
-- `Enum8/Enum16` → `String`
-- `Nothing` → `nil` (cannot be stored in table columns; usable in result decoding / local round‑trip)
-
-## Sample App
-
-The repo includes a full end‑to‑end sample that:
-- Connects to ClickHouse
-- Creates a table with all supported types
-- Inserts rows
-- Reads back and validates every field
-- Exercises query events, query options, decodable rows, and early cancel
-
-Run it:
+## Development
 
 ```bash
-swift run ClickHouseNativeSample
+swift test                      # without a server
+Scripts/test.sh 24.8 26.9       # everything, in Docker
+swift run -c release ClickHouseNativeBench
 ```
 
-Environment variables used by the sample:
+Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
-```bash
-CLICKHOUSE_HOST=127.0.0.1
-CLICKHOUSE_PORT=9000
-CLICKHOUSE_USER=default
-CLICKHOUSE_PASSWORD=default
-CLICKHOUSE_DB=default
-CLICKHOUSE_COMPRESSION=1
-```
+## License
 
-TLS (optional):
-
-```bash
-CLICKHOUSE_USE_TLS=1
-CLICKHOUSE_TLS_HOST=127.0.0.1
-CLICKHOUSE_TLS_PORT=9440
-CLICKHOUSE_TLS_CA_PATH=/path/to/ca.crt
-CLICKHOUSE_TLS_CLIENT_CERT_PATH=/path/to/client.crt
-CLICKHOUSE_TLS_CLIENT_KEY_PATH=/path/to/client.key
-```
-
-## Dev Tools (Probe / Bench)
-
-The Probe and Bench executables live in a separate SwiftPM package under `Tools/`.
-
-Build them:
-
-```bash
-swift build --package-path Tools --product ClickHouseNativeProbe
-swift build --package-path Tools --product ClickHouseNativeBench
-```
-
-Run them:
-
-```bash
-swift run --package-path Tools ClickHouseNativeProbe
-swift run --package-path Tools ClickHouseNativeBench
-```
-
-Integration tests that validate cancellation/restart behavior use the Probe binary. If you want to run those tests manually, build it first or export one of:
-
-```bash
-CLICKHOUSE_NATIVE_PROBE_PATH=/path/to/ClickHouseNativeProbe
-CLICKHOUSE_NATIVE_TOOLS_BUILD_DIR=/path/to/Tools/.build/arm64-apple-macosx/debug
-```
-
-## Docker Quickstart (dev/test)
-
-From the repo root:
-
-```bash
-./Scripts/clickhouse-docker.sh up
-./Scripts/clickhouse-docker.sh test
-```
-
-## Notes & Limitations
-
-- One in‑flight query per client connection. Use multiple clients for parallelism.
-- Some advanced ClickHouse types are not implemented yet (e.g., AggregateFunction, Object, Geo types).
-- `Nothing` cannot be used as a table column (ClickHouse restriction).
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).

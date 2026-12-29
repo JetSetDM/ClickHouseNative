@@ -1,8 +1,6 @@
 .DS_Store
 /.build
 /.build-*
-/Tools/.build
-/Tools/.build-*
 /Packages
 xcuserdata/
 DerivedData/
@@ -11,5 +9,4 @@ DerivedData/
 .netrc
 .swiftpm-cache/
 .swiftpm-module-cache/
-.clickhouse-tls/
-*.srl
+/Package.resolved

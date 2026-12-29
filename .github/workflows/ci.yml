@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push makes the runs for the previous one pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # All tests, including TLS and restarts of the server, with the Swift that the machine comes with.
+  clickhouse:
+    name: ClickHouse ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["22.2", "23.3", "23.12", "24.8", "25.9", "26.9"]
+    steps:
+      - uses: actions/checkout@v7
+      - run: swift --version
+      - run: Scripts/test.sh "${{ matrix.version }}"
+
+  oldest-swift:
+    name: Swift 6.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: swift:6.0-noble
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.9
+        env:
+          CLICKHOUSE_PASSWORD: default
+        options: >-
+          --health-cmd "clickhouse-client --password default --query 'SELECT 1'"
+          --health-interval 2s
+          --health-retries 30
+    env:
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PASSWORD: default
+    steps:
+      - uses: actions/checkout@v7
+      - run: swift build --build-tests
+      - run: swift test --skip-build --no-parallel
+
+  # Without a server, because these machines have no Docker.
+  macos:
+    name: macOS ${{ matrix.arguments }}
+    runs-on: macos-26
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arguments: ["", "--sanitize thread", "--sanitize address"]
+    steps:
+      - uses: actions/checkout@v7
+      - run: swift --version
+      - run: swift build --build-tests ${{ matrix.arguments }}
+      - run: swift test --skip-build --no-parallel ${{ matrix.arguments }}
+        env:
+          TSAN_OPTIONS: suppressions=${{ github.workspace }}/Scripts/tsan-suppressions.txt
+
+  # Builds an app, because a library alone would not show missing parts.
+  devices:
+    name: ${{ matrix.platform }}
+    runs-on: macos-26
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [iOS, tvOS, visionOS, watchOS]
+    steps:
+      - uses: actions/checkout@v7
+      - run: >-
+          xcodebuild build -scheme ClickHouseNativeSample -destination "generic/platform=${{ matrix.platform }}"
+          CODE_SIGNING_ALLOWED=NO

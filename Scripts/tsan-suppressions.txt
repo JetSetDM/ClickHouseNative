@@ -1,0 +1,4 @@
+# A task can go on before the function that resumes it has returned. The Swift runtime synchronizes both, but does not tell
+# the Thread Sanitizer if the continuation is resumed before the task starts to wait for it, which happens on slow
+# machines. Only the continuation itself is meant here: races in data that is handed over are still reported.
+race:UnsafeContinuation.resume
